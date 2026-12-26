@@ -41,8 +41,16 @@ def test_poisson_mle_asymptotic_efficiency() -> None:
     assert abs(stats["empirical_bias"]) < 0.01
 
 
+def test_sgld_original_baseline_violates_naive_bound() -> None:
+    base = SGLD.run_original_unbounded_baseline(seed=42)
+    # Preserves original experiment verbatim, illustrating subgaussianity violation
+    assert base["empirical_gap"] > base["naive_info_bound"]
+    assert base["test_loss_std"] > 10.0
+    assert base["weight_norm"] > 20.0
+
+
 def test_sgld_bounded_loss_and_valid_bound() -> None:
-    stats = SGLD.run_simulation(n_runs=10, base_seed=42, n_steps=100)
+    stats = SGLD.run_bounded_sgld_experiment(n_runs=10, base_seed=42, n_steps=100)
     assert 0.0 <= stats["mean_train_loss"] < 1.0
     assert 0.0 <= stats["mean_test_loss"] < 1.0
     assert stats["mean_log_mi"] <= stats["mean_linear_mi"] + 1e-12

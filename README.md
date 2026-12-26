@@ -100,30 +100,30 @@ We compare two inference regimes under the **global null** $H_0$ (pure independe
 
 ## 3. Information-Theoretic Generalization Bounds for SGLD (`SGLD.py`)
 
-### Problem & Mathematical Formulation
-Trains a 2-layer ReLU MLP ($d_{\text{in}} = 10, d_{\text{hidden}} = 20, d_{\text{out}} = 1$; $d = 241$ parameters) on noisy regression data ($n_{\text{train}} = 100$, $n_{\text{test}} = 2000$) using minibatch Stochastic Gradient Langevin Dynamics (SGLD) with an $L_2$ prior (`weight_decay = 0.1`), batch size $20$, step size $\eta = 0.01$, and temperature $\tau = 0.01$:
+### Original Baseline vs. Methodological Revision
+`SGLD.py` explicitly preserves **both** experiments side by side rather than silently overwriting the original script:
+
+1. **Original Baseline (`run_original_unbounded_baseline()`):** Runs the initial repository setup verbatim—full-batch Unadjusted Langevin Dynamics (no minibatching, no $L_2$ prior, unbounded MSE loss, $\tau = 1.0$, single run on pure Gaussian noise). Weights diffuse to $\|W_T\|_2 = 25.95$, test loss explodes to `16.6653` (per-sample std `30.12`), and the single-run gap (`3.2890`) **violates** the naive 1-subgaussian trajectory bound (`2.1635`) because unbounded squared errors on Gaussian data have sub-exponential tails rather than 1-subgaussian tails.
+2. **Revised Experiment (`run_bounded_sgld_experiment()`):** Implements optimization-oriented minibatch SGLD (Raginsky et al., 2017; Pensia, Jog, & Loh, 2018) minimizing mean minibatch risk on a 2-layer ReLU MLP ($d = 241$ parameters, $n_{\text{train}} = 100$, $n_{\text{test}} = 2000$, batch size $20$, $\eta = 0.01$, $\tau = 0.01$, $L_2$ prior $\lambda = 0.1$):
 
 $$W_{t+1} = W_t - \eta \big(\nabla_W \hat{R}_{B_t}(W_t) + \lambda W_t\big) + \sqrt{2\eta\tau}\,\xi_t, \qquad \xi_t \sim \mathcal{N}(0, I_d).$$
 
-To satisfy the subgaussianity hypothesis of Xu & Raginsky (2017) rigorously, the simulation uses the smooth bounded Geman–McClure regression loss $\ell(r) = \frac{r^2}{1 + r^2} \in [0, 1)$, which is **provably $\sigma_{\text{sub}} = \frac{1}{2}$-subgaussian** for every parameter vector $W$ by Hoeffding's lemma. By Xu & Raginsky (2017) and Pensia, Jog, & Loh (2018):
+*Methodological distinction:* This optimization-oriented SGLD targets the empirical-risk Gibbs measure (Raginsky et al., 2017; Pensia et al., 2018) and is distinct from Welling & Teh (2011)'s Bayesian posterior-sampling SGLD (which sums minibatch log-likelihood gradients with $N/n$ scaling and uses decaying Robbins–Monro step sizes $\epsilon_t$).
+
+To satisfy the hypotheses of Xu & Raginsky (2017) and Pensia et al. (2018) rigorously, the revised experiment uses the smooth bounded Geman–McClure loss $\ell(r) = \frac{r^2}{1 + r^2} \in [0, 1)$, which is **provably $\sigma_{\text{sub}} = \frac{1}{2}$-subgaussian** for every parameter vector $W$ by Hoeffding's lemma. Since $-\eta\lambda W_t$ is deterministic given $W_t$, only the data-dependent minibatch gradient $g_t = \nabla_W \hat{R}_{B_t}(W_t)$ enters $I(W_{t+1}; S \mid W_t)$:
 
 $$\left|\mathbb{E}_{S, W_T}\!\left[R(W_T) - \hat{R}_S(W_T)\right]\right| \le \sqrt{\frac{2\sigma_{\text{sub}}^2}{n_{\text{train}}}\, I(W_T; S)},$$
 
 $$I(W_T; S) \le \sum_{t=0}^{T-1} \frac{d}{2}\log\!\left(1 + \frac{\eta\,\mathbb{E}[\|g_t\|_2^2]}{2 d \tau}\right) \le \frac{\eta}{4\tau}\sum_{t=0}^{T-1} \mathbb{E}[\|g_t\|_2^2].$$
 
-Because the theorem bounds the *expected* generalization error across draws of $(S, W_T) \sim P^n \otimes P_{W_T \mid S}$ for a **fixed** data-generating distribution $P$, `SGLD.py` fixes $P$ once, averages over `n_runs = 20` independent dataset/trajectory draws, and averages $\|g_t\|_2^2$ across runs *before* applying the concave $\log(1 + \cdot)$ in Pensia et al. (2018) Theorem 1. Note that this uses the empirical-risk optimization formulation of SGLD (Raginsky et al., 2017; Pensia et al., 2018), which differs from Welling & Teh (2011)'s Bayesian posterior-sampling SGLD (summed log-likelihood with $N/n$ scaling and decaying step sizes $\epsilon_t$).
+Because the theorem bounds the *expected* generalization error across draws of $(S, W_T) \sim P^n \otimes P_{W_T \mid S}$ for a **fixed** data-generating distribution $P$, `run_bounded_sgld_experiment()` fixes $P$ once, averages over `n_runs = 20` independent dataset/trajectory draws, and averages $\|g_t\|_2^2$ across runs *before* applying the concave $\log(1 + \cdot)$ in Pensia et al. (2018) Theorem 1.
 
-### Verified Results (`n_runs = 20`, fixed $P$, `n_steps = 150`, `base_seed = 42`)
+### Verified Results (`base_seed = 42`)
 
-| Quantity | Value |
-|---|---|
-| Subgaussian parameter $\sigma_{\text{sub}}$ (loss in $[0, 1)$) | `0.50` |
-| Mean Train Loss | `0.2844` |
-| Mean Test Loss | `0.3014` |
-| Empirical Expected Generalization Gap $|\hat{\mathbb{E}}[R - \hat{R}_S]|$ | `0.0169` |
-| Trajectory MI Bound (log form / linear form) | `5.3498` / `5.3506` nats |
-| Theoretical Generalization Upper Bound | `0.1636` |
-| Mean Final Weight Norm $\|W_T\|_2$ | `3.4533` |
+| Experiment | Train Loss | Test Loss | Empirical Gap | Trajectory MI Bound | Gen. Upper Bound | Final $\|W_T\|_2$ | Theorem Valid? |
+|---|---:|---:|---:|---:|---:|---:|:---:|
+| Original Baseline (unbounded MSE, full-batch ULA, 1 run) | `13.3764` | `16.6653` (std `30.12`) | `3.2890` | `234.03` nats | `2.1635` (naive 1-subg) | `25.95` | **No (violated)** |
+| Revised Minibatch SGLD (bounded loss $\in [0,1)$, $\sigma_{\text{sub}}=0.5$, fixed $P$, 20 runs) | `0.2844` | `0.3014` | `0.0169` | `5.3498` / `5.3506` nats | `0.1636` | `3.45` | **Yes (`9.7x` margin)** |
 
 ### Limitations
 - As expected for trajectory-level mutual-information bounds that sum per-step gradient norms without conditioning on the data-dependent trajectory (unlike Negrea et al., 2019), the bound (`0.1636`) is loose relative to the empirical gap (`0.0169`) by roughly $9.7\times$.
