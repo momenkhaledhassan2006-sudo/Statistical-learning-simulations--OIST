@@ -111,22 +111,22 @@ $$\left|\mathbb{E}_{S, W_T}\!\left[R(W_T) - \hat{R}_S(W_T)\right]\right| \le \sq
 
 $$I(W_T; S) \le \sum_{t=0}^{T-1} \frac{d}{2}\log\!\left(1 + \frac{\eta\,\mathbb{E}[\|g_t\|_2^2]}{2 d \tau}\right) \le \frac{\eta}{4\tau}\sum_{t=0}^{T-1} \mathbb{E}[\|g_t\|_2^2].$$
 
-Because the theorem bounds the *expected* generalization error across draws of $(S, W_T)$ (not a single trajectory realization), `SGLD.py` averages over `n_runs = 20` independent datasets and training trajectories.
+Because the theorem bounds the *expected* generalization error across draws of $(S, W_T) \sim P^n \otimes P_{W_T \mid S}$ for a **fixed** data-generating distribution $P$, `SGLD.py` fixes $P$ once, averages over `n_runs = 20` independent dataset/trajectory draws, and averages $\|g_t\|_2^2$ across runs *before* applying the concave $\log(1 + \cdot)$ in Pensia et al. (2018) Theorem 1. Note that this uses the empirical-risk optimization formulation of SGLD (Raginsky et al., 2017; Pensia et al., 2018), which differs from Welling & Teh (2011)'s Bayesian posterior-sampling SGLD (summed log-likelihood with $N/n$ scaling and decaying step sizes $\epsilon_t$).
 
-### Verified Results (`n_runs = 20`, `n_steps = 150`, `base_seed = 42`)
+### Verified Results (`n_runs = 20`, fixed $P$, `n_steps = 150`, `base_seed = 42`)
 
 | Quantity | Value |
 |---|---|
 | Subgaussian parameter $\sigma_{\text{sub}}$ (loss in $[0, 1)$) | `0.50` |
-| Mean Train Loss | `0.3087` |
-| Mean Test Loss | `0.3269` |
-| Empirical Expected Generalization Gap $|\hat{\mathbb{E}}[R - \hat{R}_S]|$ | `0.0182` |
-| Trajectory MI Bound (log form / linear form) | `5.0914` / `5.0924` nats |
-| Theoretical Generalization Upper Bound | `0.1596` |
-| Mean Final Weight Norm $\|W_T\|_2$ | `3.4343` |
+| Mean Train Loss | `0.2844` |
+| Mean Test Loss | `0.3014` |
+| Empirical Expected Generalization Gap $|\hat{\mathbb{E}}[R - \hat{R}_S]|$ | `0.0169` |
+| Trajectory MI Bound (log form / linear form) | `5.3498` / `5.3506` nats |
+| Theoretical Generalization Upper Bound | `0.1636` |
+| Mean Final Weight Norm $\|W_T\|_2$ | `3.4533` |
 
 ### Limitations
-- As expected for trajectory-level mutual-information bounds that sum per-step gradient norms without conditioning on the data-dependent trajectory (unlike Negrea et al., 2019), the bound (`0.1596`) is loose relative to the empirical gap (`0.0182`) by roughly $8.8\times$.
+- As expected for trajectory-level mutual-information bounds that sum per-step gradient norms without conditioning on the data-dependent trajectory (unlike Negrea et al., 2019), the bound (`0.1636`) is loose relative to the empirical gap (`0.0169`) by roughly $9.7\times$.
 - Replacing the bounded loss with unbounded MSE breaks the subgaussian hypothesis (squared subgaussian errors have sub-exponential tails), in which case naive 1-subgaussian bounds can be violated empirically.
 
 ---

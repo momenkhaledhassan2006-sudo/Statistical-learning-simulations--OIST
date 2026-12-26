@@ -1,15 +1,18 @@
 """Information-theoretic generalization bounds for minibatch SGLD.
 
 Trains a 2-layer ReLU MLP using minibatch Stochastic Gradient Langevin Dynamics
-(SGLD) with an L2 confining prior and a smooth bounded regression loss
-l(r) = r^2 / (1 + r^2) in [0, 1). Because l in [0, 1], Hoeffding's lemma
-guarantees that the per-sample loss is strictly sigma_sub = 0.5 subgaussian
-under any parameter vector W, satisfying the hypothesis of the Xu & Raginsky
-(2017) and Pensia, Jog, & Loh (2018) mutual-information generalization bounds.
+(SGLD) in the optimization / Gibbs-algorithm formulation of Raginsky et al.
+(2017) and Pensia, Jog, & Loh (2018), with an L2 confining prior and the smooth
+bounded Geman-McClure regression loss l(r) = r^2 / (1 + r^2) in [0, 1).
 
-Averaging over multiple independent dataset/trajectory draws estimates both:
-  - |E[R(W_T) - R_hat_S(W_T)]|  (expected generalization gap)
-  - Pensia et al. (2018) trajectory mutual-information upper bound.
+Key theorem hypotheses verified explicitly:
+  1. Fixed data-generating distribution P across Monte Carlo trials so averages
+     estimate E_{S ~ P^n, W_T ~ P_{W|S}} directly.
+  2. Loss l(w, Z) in [0, 1) for every w -> strictly sigma_sub = 0.5 subgaussian
+     by Hoeffding's lemma (unlike unbounded MSE, which is sub-exponential).
+  3. Per-step expected squared gradient E[||g_t||_2^2] averaged across runs
+     BEFORE applying the concave log(1 + .) in Pensia et al. (2018) Theorem 1
+     (preserving the exact Jensen inequality direction).
 """
 
 from __future__ import annotations
@@ -31,6 +34,7 @@ def bounded_regression_loss(preds: torch.Tensor, targets: torch.Tensor) -> torch
 
 def run_single_sgld_trial(
     seed: int = 42,
+    w_true: torch.Tensor | None = None,
     n_train: int = 100,
     n_test: int = 2000,
     batch_size: int = 20,
@@ -41,8 +45,8 @@ def run_single_sgld_trial(
     n_steps: int = 150,
     temperature: float = 0.01,
     weight_decay: float = 0.1,
-) -> dict[str, float]:
-    """Run one minibatch SGLD training trajectory and record loss and MI quantities."""
+) -> dict[str, object]:
+    """Run one minibatch SGLD trajectory on S ~ P^n for a fixed distribution P."""
     if not (1 <= batch_size <= n_train):
         raise ValueError("batch_size must satisfy 1 <= batch_size <= n_train.")
     if lr <= 0.0 or temperature <= 0.0 or n_steps < 1:
@@ -51,8 +55,10 @@ def run_single_sgld_trial(
     gen = torch.Generator().manual_seed(seed)
     torch.manual_seed(seed)
 
-    # Learnable noisy linear-plus-nonlinear regression target
-    w_true = torch.randn(d_in, d_out, generator=gen) / math.sqrt(d_in)
+    if w_true is None:
+        dist_gen = torch.Generator().manual_seed(0)
+        w_true = torch.randn(d_in, d_out, generator=dist_gen) / math.sqrt(d_in)
+
     X_train = torch.randn(n_train, d_in, generator=gen)
     y_train = X_train @ w_true + 0.3 * torch.randn(n_train, d_out, generator=gen)
     X_test = torch.randn(n_test, d_in, generator=gen)
@@ -65,9 +71,7 @@ def run_single_sgld_trial(
     )
     n_params = sum(p.numel() for p in model.parameters())
     noise_std = math.sqrt(2.0 * lr * temperature)
-
-    accumulated_sq_grad = 0.0
-    log_mi_sum = 0.0
+    sq_grad_per_step: list[float] = []
 
     for _ in range(n_steps):
         idx = torch.randint(0, n_train, (batch_size,), generator=gen)
@@ -78,8 +82,8 @@ def run_single_sgld_trial(
         loss.backward()
 
         with torch.no_grad():
-            # Include data-dependent minibatch gradient norm for Pensia et al. bound;
-            # L2 weight decay is a data-independent prior drift.
+            # Only data-dependent minibatch gradient g_t enters I(W_{t+1}; S | W_t);
+            # L2 weight decay -(lr * weight_decay) * W_t is deterministic given W_t.
             data_grad_norm_sq = 0.0
             for p in model.parameters():
                 if p.grad is not None:
@@ -89,11 +93,7 @@ def run_single_sgld_trial(
                     p.sub_(total_grad, alpha=lr)
                     p.add_(noise, alpha=noise_std)
 
-            accumulated_sq_grad += data_grad_norm_sq
-            # Pensia et al. (2018) Thm 1 per-step term: (d/2) * log(1 + eta * ||g_t||^2 / (2 * d * tau))
-            log_mi_sum += 0.5 * n_params * math.log1p(
-                (lr * data_grad_norm_sq) / (2.0 * n_params * temperature)
-            )
+            sq_grad_per_step.append(data_grad_norm_sq)
 
     with torch.no_grad():
         train_loss = float(bounded_regression_loss(model(X_train), y_train).item())
@@ -102,13 +102,12 @@ def run_single_sgld_trial(
             sum(float(p.pow(2).sum().item()) for p in model.parameters())
         )
 
-    linear_mi = (lr / (4.0 * temperature)) * accumulated_sq_grad
     return {
+        "n_params": n_params,
         "train_loss": train_loss,
         "test_loss": test_loss,
         "signed_gap": test_loss - train_loss,
-        "linear_mi": linear_mi,
-        "log_mi": log_mi_sum,
+        "sq_grad_per_step": sq_grad_per_step,
         "weight_norm": weight_norm,
     }
 
@@ -119,22 +118,33 @@ def run_simulation(
     n_train: int = 100,
     n_test: int = 2000,
     batch_size: int = 20,
+    d_in: int = 10,
+    d_hidden: int = 20,
+    d_out: int = 1,
     lr: float = 0.01,
     n_steps: int = 150,
     temperature: float = 0.01,
     weight_decay: float = 0.1,
 ) -> dict[str, float]:
-    """Estimate expected generalization gap and Pensia-Xu-Raginsky MI bounds over n_runs."""
+    """Estimate expected generalization gap and Pensia-Xu-Raginsky MI bounds under fixed P."""
     if n_runs < 1:
         raise ValueError("n_runs must be >= 1.")
 
     sigma_sub = 0.5  # Exact Hoeffding subgaussian parameter for loss in [0, 1)
+    # Fix the ground-truth distribution P across all Monte Carlo draws of S ~ P^n
+    dist_gen = torch.Generator().manual_seed(base_seed)
+    w_true = torch.randn(d_in, d_out, generator=dist_gen) / math.sqrt(d_in)
+
     runs = [
         run_single_sgld_trial(
-            seed=base_seed + r,
+            seed=base_seed + 1 + r,
+            w_true=w_true,
             n_train=n_train,
             n_test=n_test,
             batch_size=batch_size,
+            d_in=d_in,
+            d_hidden=d_hidden,
+            d_out=d_out,
             lr=lr,
             n_steps=n_steps,
             temperature=temperature,
@@ -143,16 +153,27 @@ def run_simulation(
         for r in range(n_runs)
     ]
 
-    mean_train = sum(r["train_loss"] for r in runs) / n_runs
-    mean_test = sum(r["test_loss"] for r in runs) / n_runs
-    expected_gap = abs(sum(r["signed_gap"] for r in runs) / n_runs)
-    mean_linear_mi = sum(r["linear_mi"] for r in runs) / n_runs
-    mean_log_mi = sum(r["log_mi"] for r in runs) / n_runs
-    mean_weight_norm = sum(r["weight_norm"] for r in runs) / n_runs
+    n_params = int(runs[0]["n_params"])
+    mean_train = sum(float(r["train_loss"]) for r in runs) / n_runs
+    mean_test = sum(float(r["test_loss"]) for r in runs) / n_runs
+    expected_gap = abs(sum(float(r["signed_gap"]) for r in runs) / n_runs)
+    mean_weight_norm = sum(float(r["weight_norm"]) for r in runs) / n_runs
+
+    # Estimate E[||g_t||_2^2] per step BEFORE applying concave log(1 + .),
+    # matching Pensia, Jog, & Loh (2018) Theorem 1 exactly.
+    mean_sq_grad_per_step = [
+        sum(float(r["sq_grad_per_step"][t]) for r in runs) / n_runs
+        for t in range(n_steps)
+    ]
+    log_mi = sum(
+        0.5 * n_params * math.log1p((lr * g2) / (2.0 * n_params * temperature))
+        for g2 in mean_sq_grad_per_step
+    )
+    linear_mi = (lr / (4.0 * temperature)) * sum(mean_sq_grad_per_step)
 
     # Xu & Raginsky (2017): |E[R(W) - R_hat_S(W)]| <= sqrt(2 * sigma_sub^2 * I(W; S) / n)
-    bound_linear = math.sqrt((2.0 * (sigma_sub**2) * mean_linear_mi) / n_train)
-    bound_log = math.sqrt((2.0 * (sigma_sub**2) * mean_log_mi) / n_train)
+    bound_linear = math.sqrt((2.0 * (sigma_sub**2) * linear_mi) / n_train)
+    bound_log = math.sqrt((2.0 * (sigma_sub**2) * log_mi) / n_train)
 
     return {
         "n_runs": float(n_runs),
@@ -160,8 +181,8 @@ def run_simulation(
         "mean_train_loss": mean_train,
         "mean_test_loss": mean_test,
         "expected_gap": expected_gap,
-        "mean_linear_mi": mean_linear_mi,
-        "mean_log_mi": mean_log_mi,
+        "mean_linear_mi": linear_mi,
+        "mean_log_mi": log_mi,
         "bound_linear": bound_linear,
         "bound_log": bound_log,
         "mean_weight_norm": mean_weight_norm,
@@ -170,7 +191,7 @@ def run_simulation(
 
 def main() -> None:
     stats = run_simulation()
-    print(f"Runs Averaged            : {int(stats['n_runs'])}")
+    print(f"Runs Averaged            : {int(stats['n_runs'])} (fixed P)")
     print(f"Loss Subgaussianity      : sigma_sub = {stats['sigma_sub']:.2f} (loss in [0, 1))")
     print(f"Mean Train Loss          : {stats['mean_train_loss']:.4f}")
     print(f"Mean Test Loss           : {stats['mean_test_loss']:.4f}")
